@@ -10,15 +10,16 @@ export DISABLE_AUTOUPDATER="1"
 export DISABLE_TELEMETRY="1"
 export DISABLE_ERROR_REPORTING="1"
 export DISABLE_BUG_COMMAND="1"
-export BROWSER="/Users/mac/Personal/70_Systems/Network/Clash/claude配置/claude-firefox-gate.sh"
+export BROWSER="/Users/mac/.local/bin/ai-browser-open"
 export CLAUDE_SAFE_LAUNCH="1"
 
 OPERATION_GUARD="/Users/mac/Personal/70_Systems/Network/Clash/claude配置/claude-operation-guard.py"
-OPERATION_GUARD_SHA256="acfc4a537ceac1ac5cdc8577ba454898e01e663818e705ee53fc2be6dcc9af86"
+OPERATION_GUARD_SHA256="6d8e43679a968ec8b2f3bbef9def4b0edf31f51e5313a4d7e5388cb4f2b60c49"
 CLAUDE_SETTINGS="/Users/mac/.claude/settings.json"
 
 # Test-only controls must never reach a real Claude Code session.
 unset CLAUDE_OPERATION_GUARD_TESTING CLAUDE_OPERATION_GUARD_TEST_DECISION CLAUDE_OPERATION_GUARD_LEASE_DIR
+unset AI_BROWSER_OPEN_DRY_RUN AI_BROWSER_OPEN_TEST_DECISION CLAUDE_BROWSER_DRY_RUN
 
 if [[ ! -x "$OPERATION_GUARD" ]]; then
   echo "Blocked: Claude operation guard is missing or not executable." >&2
@@ -31,10 +32,16 @@ if [[ "$operation_guard_actual_sha256" != "$OPERATION_GUARD_SHA256" ]]; then
   exit 78
 fi
 
-if ! /usr/bin/python3 "$OPERATION_GUARD" --self-check "$CLAUDE_SETTINGS"; then
-  echo "Blocked: Claude operation guard is not registered correctly." >&2
+if ! /usr/bin/python3 "$OPERATION_GUARD" --chain-check "$CLAUDE_SETTINGS"; then
+  echo "Blocked: Claude safety chain is incomplete or has drifted." >&2
   exit 78
 fi
+
+if [[ "${CLAUDE_SAFETY_PREFLIGHT_ONLY:-0}" == "1" ]]; then
+  echo "Claude safety preflight OK"
+  exit 0
+fi
+unset CLAUDE_SAFETY_PREFLIGHT_ONLY
 
 /Users/mac/Personal/70_Systems/Network/Clash/claude配置/claude-exit-guard.sh
 

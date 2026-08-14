@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Purpose-aware browser router for guarded Claude entry points.
+set -euo pipefail
+
+SAFE_FIREFOX_GATE="/Users/mac/Personal/70_Systems/Network/Clash/claude配置/claude-firefox-gate.sh"
+TABBIT_APP="/Applications/Tabbit Browser.app"
+url="${1:-}"
+
+[[ -n "$url" ]] || {
+  echo "ai-browser-open: missing URL" >&2
+  exit 2
+}
+
+classification="$(/usr/bin/python3 - "$url" <<'PY'
+import sys
+from urllib.parse import urlsplit
+
+url = sys.argv[1]
+if any(ord(char) < 32 or ord(char) == 127 for char in url) or chr(92) in url:
+    raise SystemExit(2)
+
+parsed = urlsplit(url)
+if parsed.scheme.lower() not in {"http", "https"}:
+    raise SystemExit(2)
+if parsed.username is not None or parsed.password is not None or not parsed.hostname:
+    raise SystemExit(2)
+try:
+    parsed.port
+except ValueError:
+    raise SystemExit(2)
+
+host = parsed.hostname.lower()
+claude_roots = (
+    "claude.ai",
+    "claude.com",
+    "claude.app",
+    "clau.de",
+    "anthropic.com",
+    "claudeusercontent.com",
+    "anthropicusercontent.com",
+    "claudemcpclient.com",
+    "claudemcpcontent.com",
+)
+
+def within(root):
+    return host == root or host.endswith("." + root)
+
+if host == "anthropic.auth0.com":
+    route_class = "AUTH"
+elif any(within(root) for root in claude_roots):
+    route_class = "AMBIGUOUS_CLAUDE"
+elif any(marker in host for marker in ("claude", "anthropic", "auth0")):
+    route_class = "REJECT_LOOKALIKE"
+else:
+    route_class = "ORDINARY"
+
+safe_path = parsed.path or "/"
+print(f"{route_class}\t{host}\t{safe_path[:160]}")
+PY
+)" || {
+  echo "ai-browser-open: blocked invalid URL" >&2
+  exit 2
+}
+
+IFS=$'\t' read -r route_class host safe_path <<< "$classification"
+route=""
+
+if [[ "${AI_BROWSER_OPEN_DRY_RUN:-0}" == "1" ]]; then
+  if [[ "$route_class" == "AMBIGUOUS_CLAUDE" && -z "${AI_BROWSER_OPEN_TEST_DECISION:-}" ]]; then
+    echo "ai-browser-open: dry-run requires an explicit AI_BROWSER_OPEN_TEST_DECISION for ambiguous Claude URLs" >&2
+    exit 2
+  fi
+  case "$route_class" in
+    AUTH) printf 'ROUTE=safe-firefox\n' ;;
+    ORDINARY) printf 'ROUTE=tabbit\n' ;;
+    AMBIGUOUS_CLAUDE)
+      case "${AI_BROWSER_OPEN_TEST_DECISION:-}" in
+        firefox) printf 'ROUTE=safe-firefox\n' ;;
+        tabbit) printf 'ROUTE=tabbit\n' ;;
+        *) exit 2 ;;
+      esac
+      ;;
+    *) exit 2 ;;
+  esac
+  exit 0
+fi
+
+case "$route_class" in
+  AUTH)
+    route="safe-firefox"
+    ;;
+  ORDINARY)
+    route="tabbit"
+    ;;
+  REJECT_LOOKALIKE)
+    echo "ai-browser-open: blocked Claude/Anthropic lookalike host" >&2
+    exit 2
+    ;;
+  AMBIGUOUS_CLAUDE)
+    decision="${AI_BROWSER_OPEN_TEST_DECISION:-}"
+    if [[ -z "$decision" ]]; then
+      prompt="Claude Code 请求打开：
+
+域名：$host
+路径：$safe_path
+
+普通公开资料请选择「普通查阅」；只有 Claude 登录、OAuth 或账号验证才选择「登录授权」。"
+      result="$(/usr/bin/osascript -e '
+on run argv
+  set promptText to item 1 of argv
+  set answer to display dialog promptText buttons {"拒绝", "登录授权", "普通查阅"} default button "拒绝" cancel button "拒绝" with title "Claude 浏览器安全分流" giving up after 45
+  if gave up of answer is true then return "DENY"
+  return button returned of answer
+end run
+' "$prompt" 2>/dev/null)" || {
+        echo "ai-browser-open: denied or cancelled" >&2
+        exit 1
+      }
+      case "$result" in
+        "普通查阅") decision="tabbit" ;;
+        "登录授权") decision="firefox" ;;
+        *) decision="deny" ;;
+      esac
+    fi
+    case "$decision" in
+      tabbit) route="tabbit" ;;
+      firefox) route="safe-firefox" ;;
+      deny)
+        echo "ai-browser-open: denied" >&2
+        exit 1
+        ;;
+      *)
+        echo "ai-browser-open: invalid local decision" >&2
+        exit 2
+        ;;
+    esac
+    ;;
+  *)
+    echo "ai-browser-open: internal classification error" >&2
+    exit 2
+    ;;
+esac
+
+case "$route" in
+  tabbit)
+    [[ -d "$TABBIT_APP" ]] || {
+      echo "ai-browser-open: Tabbit Browser is unavailable" >&2
+      exit 78
+    }
+    exec /usr/bin/open -a "$TABBIT_APP" "$url"
+    ;;
+  safe-firefox)
+    [[ -x "$SAFE_FIREFOX_GATE" ]] || {
+      echo "ai-browser-open: Safe Firefox gate is unavailable" >&2
+      exit 78
+    }
+    exec "$SAFE_FIREFOX_GATE" "$url"
+    ;;
+esac

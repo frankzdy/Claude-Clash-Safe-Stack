@@ -2,9 +2,11 @@
 """Lightweight PreToolUse guard for Claude Code running through Safe Cursor."""
 
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -13,7 +15,38 @@ from typing import Any, Dict, Optional, Tuple
 
 GUARD_ROOT = Path("/Users/mac/Personal/70_Systems/Network/Clash/claude配置")
 SETTINGS = Path("/Users/mac/.claude/settings.json")
+USER_HOME = Path("/Users/mac")
+BROWSER_ROUTER = Path("/Users/mac/.local/bin/ai-browser-open")
+BROWSER_GUARD = GUARD_ROOT / "claude-bash-browser-guard.sh"
+BROWSER_DETECTOR = GUARD_ROOT / "claude-bash-browser-guard.py"
+FIREFOX_GATE = GUARD_ROOT / "claude-firefox-gate.sh"
+FIREFOX_OPEN = GUARD_ROOT / "open-claude-firefox.sh"
+EXIT_GUARD = GUARD_ROOT / "claude-exit-guard.sh"
 HOOK_EVENT = "PreToolUse"
+
+CHAIN_FILE_HASHES = {
+    BROWSER_GUARD: "0ab18ec7f61c12002547e11158750f049c0351864cb28f56381ce0603150be37",
+    BROWSER_DETECTOR: "0c1b30f6ed58b9df916ccfd56dcd21b1eb148b1995d1e4b1d83c7f4f53f799ce",
+    BROWSER_ROUTER: "9475d455d3a1f4827bbd3368b22873e666f2ff742170e60031c84c9270406032",
+    FIREFOX_GATE: "8b432147b8cac3bbf9e4b29be0ab9a68111d3823d3725dea54a71975ee7a9856",
+    FIREFOX_OPEN: "fec25e46e727500b3ea55a72c04466e8e5159552f829dc8e87dcba55e8dd709d",
+    EXIT_GUARD: "e5dbef93f2cc3f6857a8c658993c6c86bf7a43b2f6c9c6b0b0412f73dd9c1991",
+}
+
+EXPECTED_SETTINGS_ENV = {
+    "HTTP_PROXY": "http://127.0.0.1:17890",
+    "HTTPS_PROXY": "http://127.0.0.1:17890",
+    "NO_PROXY": "localhost,127.0.0.1,::1,.local",
+    "BROWSER": str(BROWSER_ROUTER),
+    "DISABLE_AUTOUPDATER": "1",
+}
+
+EXPECTED_HOOKS = {
+    "Bash": str(BROWSER_GUARD),
+    r"^(Bash|Edit|Write|NotebookEdit|MultiEdit|mcp__.*figma.*__.*)$": str(
+        GUARD_ROOT / "claude-operation-guard.py"
+    ),
+}
 
 FIGMA_WRITE_TOOLS = {
     "add_code_connect_map",
@@ -29,6 +62,7 @@ PROTECTED_PATHS = (
     Path("/Users/mac/.claude"),
     Path("/Users/mac/.local/bin/ccf"),
     Path("/Users/mac/.local/bin/claude"),
+    BROWSER_ROUTER,
     GUARD_ROOT,
     Path("/Users/mac/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev"),
     Path("/Library"),
@@ -92,10 +126,41 @@ def redact_target(value: str) -> str:
 
 def lease_directory() -> Path:
     configured = os.environ.get("CLAUDE_OPERATION_GUARD_LEASE_DIR")
-    path = Path(configured) if configured else Path(f"/tmp/claude-operation-guard-{os.getuid()}")
+    path = (
+        Path(configured)
+        if configured
+        else Path.home() / ".local" / "state" / "claude-operation-guard"
+    )
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.chmod(0o700)
     return path
+
+
+def lease_secret() -> bytes:
+    directory = lease_directory()
+    secret_file = directory / "secret"
+    try:
+        secret = secret_file.read_bytes()
+    except OSError:
+        secret = b""
+    if len(secret) >= 32:
+        return secret
+    secret = secrets.token_bytes(32)
+    temporary = directory / f".secret.{os.getpid()}"
+    temporary.write_bytes(secret)
+    temporary.chmod(0o600)
+    try:
+        temporary.replace(secret_file)
+    except OSError:
+        try:
+            existing = secret_file.read_bytes()
+            if len(existing) >= 32:
+                return existing
+        except OSError:
+            pass
+        raise
+    secret_file.chmod(0o600)
+    return secret
 
 
 def lease_key(session_id: str, cwd: Path, action: str, target: str) -> str:
@@ -109,13 +174,19 @@ def lease_key(session_id: str, cwd: Path, action: str, target: str) -> str:
         sort_keys=True,
         ensure_ascii=False,
     )
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return hmac.new(lease_secret(), raw.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def lease_exists(key: str) -> bool:
     path = lease_directory() / key
     try:
-        return path.is_file() and path.read_text(encoding="utf-8").strip() == key
+        return (
+            path.is_file()
+            and hmac.compare_digest(
+                path.read_text(encoding="utf-8").strip(),
+                key,
+            )
+        )
     except OSError:
         return False
 
@@ -177,21 +248,91 @@ def authorize_once(payload: Dict[str, Any], action: str, target: str) -> bool:
 def write_like_command(command: str) -> bool:
     return bool(
         re.search(
-            r"(?i)(^|[;&|]\s*)(rm|mv|cp|chmod|chown|install|tee)\b|"
+            r"(?i)(^|[;&|\s]\s*)(rm|mv|cp|chmod|chown|install|tee)\b|"
             r"\bsed\s+-[^\n]*i\b|\bperl\s+-[^\n]*p?i\b|(^|[^<])>{1,2}",
+            command,
+        )
+        or re.search(
+            r"(?i)\bopen\s*\([^)]*,\s*[\"'][wax+]|"
+            r"\.(?:write_text|write_bytes)\s*\(|"
+            r"\b(?:writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream)\s*\(|"
+            r"\bFile\.(?:write|open)\s*\(",
             command,
         )
     )
 
 
+def normalize_command_paths(command: str) -> str:
+    normalized = command.replace("${HOME}", str(USER_HOME)).replace(
+        "$HOME", str(USER_HOME)
+    )
+    return re.sub(r"(?<![A-Za-z0-9_])~(?=/)", str(USER_HOME), normalized)
+
+
+def git_operation(command: str) -> Optional[str]:
+    pattern = re.compile(
+        r"(?:^|[;&|]\s*)"
+        r"(?:env(?:\s+-\S+|\s+[A-Za-z_][A-Za-z0-9_]*=\S+)*\s+)?"
+        r"(?:command\s+(?:--\s+)?)?"
+        r"git"
+        r"(?:\s+(?:-C(?:=[^=\s]+|\s+\S+)|-c(?:=[^=\s]+|\s+\S+)|"
+        r"-[Cc]\S+|"
+        r"--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*"
+        r"\s+(push|pull|merge|rebase)\b",
+        re.IGNORECASE,
+    )
+    match = pattern.search(command)
+    return match.group(1).lower() if match else None
+
+
+def subprocess_scripts(command: str) -> list:
+    patterns = (
+        r"\b(?:bash|sh|zsh)\s+-c\s+([\"'])(.*?)\1",
+        r"\b(?:python[0-9.]*)\s+-c\s+([\"'])(.*?)\1",
+        r"\bnode\s+-e\s+([\"'])(.*?)\1",
+        r"\bruby\s+-e\s+([\"'])(.*?)\1",
+        r"\bosascript\s+-e\s+([\"'])(.*?)\1",
+        r"\bos\.system\s*\(\s*([\"'])(.*?)\1\s*\)",
+    )
+    scripts = []
+    for pattern in patterns:
+        for match in re.finditer(pattern, command, re.IGNORECASE):
+            scripts.append(match.group(2))
+    return scripts
+
+
+def has_write_to_protected_path(command: str) -> bool:
+    normalized = normalize_command_paths(command)
+    protected_markers = tuple(
+        str(path).lower() for path in PROTECTED_PATHS if str(path)
+    )
+    if any(marker in normalized.lower() for marker in protected_markers):
+        if write_like_command(normalized):
+            return True
+        for script in subprocess_scripts(normalized):
+            if script and has_write_to_protected_path(script):
+                return True
+    return False
+
+
 def classify_bash(command: str) -> Tuple[str, str, str]:
     compact = " ".join(command.split())
-    lower = compact.lower()
+    normalized = normalize_command_paths(compact)
+    lower = normalized.lower()
+    git_action = git_operation(normalized)
+
+    if git_action == "push":
+        if re.search(
+            r"(?:^|\s)(?:--force(?:-with-lease)?|-f)(?:\s|=|$)",
+            lower,
+            re.IGNORECASE,
+        ):
+            return "deny", "强制推送已阻止", compact
+        if re.search(r"(?:^|\s)--delete(?:\s|$)|\s:\S+", lower, re.IGNORECASE):
+            return "deny", "远程分支删除已阻止", compact
 
     red_lines = (
         (r"(^|\s)sudo(\s|$)", "sudo 操作已阻止"),
-        (r"git\s+push\b[^\n]*(--force-with-lease|--force|-f)(\s|$)", "强制推送已阻止"),
-        (r"git\s+push\b[^\n]*--delete\b|git\s+push\b[^\n]*:\S+", "远程分支删除已阻止"),
         (r"\bvercel\b[^\n]*(--prod|--production)\b|\bnetlify\s+deploy\b[^\n]*--prod\b", "生产部署已阻止"),
         (r"\bsecurity\s+(find-|dump-keychain|export)|\b(cat|head|tail|less|more)\s+[^\n]*(\.ssh/|id_rsa|id_ed25519|login data|cookies)", "凭据访问已阻止"),
         (r"\b(curl|wget)\b[^\n]*\|\s*(ba)?sh\b", "来源不明的远程脚本管道已阻止"),
@@ -202,19 +343,15 @@ def classify_bash(command: str) -> Tuple[str, str, str]:
         if re.search(pattern, lower, re.IGNORECASE):
             return "deny", reason, compact
 
-    protected_markers = (
-        "/users/mac/.claude",
-        "/users/mac/.local/bin/ccf",
-        "/users/mac/.local/bin/claude",
-        "/users/mac/personal/70_systems/network/clash/claude配置",
-        "clash-verge-rev.clash-verge-rev",
-    )
-    if write_like_command(compact) and any(marker in lower for marker in protected_markers):
+    if has_write_to_protected_path(compact):
         return "deny", "Claude、Cursor 或 Clash 安全配置变更已阻止", compact
 
+    if git_action == "push":
+        return "authorize", "Git 推送", compact
+    if git_action in {"pull", "merge", "rebase"}:
+        return "authorize", "Git 合并或拉取", compact
+
     yellow = (
-        (r"\bgit\s+push\b", "Git 推送"),
-        (r"\bgit\s+(pull|merge|rebase)\b", "Git 合并或拉取"),
         (r"\b(vercel|netlify\s+deploy)\b", "Preview 部署"),
         (r"\bbrew\s+install\b|\b(npm|pnpm|yarn)\b[^\n]*\s(-g|--global)\b|\bpipx\s+install\b", "全局工具安装"),
         (r"\bdocker\s+compose\s+down\b[^\n]*(-v|--volumes)\b|\bdocker\s+(volume|system)\s+prune\b", "本地容器数据删除"),
@@ -294,29 +431,85 @@ def handle(payload: Dict[str, Any]) -> int:
     return 0
 
 
-def self_check(settings_path: Path) -> int:
+def validate_settings(settings_path: Path) -> list:
+    errors = []
     try:
         settings = json.loads(settings_path.read_text(encoding="utf-8"))
-        hooks = settings.get("hooks", {}).get("PreToolUse", [])
-        commands = [
-            hook.get("command")
-            for group in hooks
-            for hook in group.get("hooks", [])
-            if isinstance(hook, dict)
-        ]
-        if str(Path(__file__).resolve()) not in commands:
-            raise ValueError("operation guard hook is not registered")
-        if settings.get("skipDangerousModePermissionPrompt") is not True:
-            raise ValueError("dangerously preference changed")
-    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
-        print(f"claude-operation-guard self-check failed: {error}", file=sys.stderr)
+    except (OSError, TypeError, json.JSONDecodeError) as error:
+        return [f"settings unreadable or invalid: {error}"]
+
+    env = settings.get("env")
+    if not isinstance(env, dict):
+        errors.append("settings env is missing")
+        env = {}
+    for key, expected in EXPECTED_SETTINGS_ENV.items():
+        if env.get(key) != expected:
+            errors.append(f"settings env drift: {key}")
+    for forbidden in ("ALL_PROXY", "all_proxy"):
+        if forbidden in env:
+            errors.append(f"forbidden proxy setting present: {forbidden}")
+
+    hooks = settings.get("hooks", {}).get("PreToolUse", [])
+    registrations = set()
+    if isinstance(hooks, list):
+        for group in hooks:
+            if not isinstance(group, dict):
+                continue
+            matcher = group.get("matcher")
+            for hook in group.get("hooks", []):
+                if isinstance(hook, dict) and hook.get("type") == "command":
+                    registrations.add((matcher, hook.get("command")))
+    for matcher, command in EXPECTED_HOOKS.items():
+        if (matcher, command) not in registrations:
+            errors.append(f"required PreToolUse hook missing: {matcher}")
+
+    if settings.get("skipDangerousModePermissionPrompt") is not True:
+        errors.append("dangerously preference changed")
+    return errors
+
+
+def verify_file_hashes(expected_files: Dict[Path, str]) -> list:
+    errors = []
+    for path, expected_hash in expected_files.items():
+        try:
+            if not path.is_file():
+                errors.append(f"guard file missing: {path}")
+                continue
+            if not os.access(path, os.X_OK):
+                errors.append(f"guard file is not executable: {path}")
+                continue
+            actual_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as error:
+            errors.append(f"guard file unreadable: {path}: {error}")
+            continue
+        if actual_hash != expected_hash:
+            errors.append(f"guard hash drift: {path}")
+    return errors
+
+
+def report_check_errors(label: str, errors: list) -> int:
+    if errors:
+        for error in errors:
+            print(f"claude-operation-guard {label} failed: {error}", file=sys.stderr)
         return 1
     return 0
+
+
+def self_check(settings_path: Path) -> int:
+    return report_check_errors("self-check", validate_settings(settings_path))
+
+
+def chain_check(settings_path: Path) -> int:
+    errors = validate_settings(settings_path)
+    errors.extend(verify_file_hashes(CHAIN_FILE_HASHES))
+    return report_check_errors("chain-check", errors)
 
 
 def main() -> int:
     if len(sys.argv) == 3 and sys.argv[1] == "--self-check":
         return self_check(Path(sys.argv[2]))
+    if len(sys.argv) == 3 and sys.argv[1] == "--chain-check":
+        return chain_check(Path(sys.argv[2]))
     try:
         payload = json.load(sys.stdin)
     except (json.JSONDecodeError, OSError, TypeError):

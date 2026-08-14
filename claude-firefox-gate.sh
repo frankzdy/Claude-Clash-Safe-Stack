@@ -40,7 +40,7 @@ PY
 
 allowed=0
 case "$host" in
-  claude.ai|*.claude.ai|claude.com|*.claude.com|claude.app|*.claude.app|clau.de|*.clau.de|anthropic.com|*.anthropic.com|anthropic.auth0.com|accounts.google.com)
+  claude.ai|*.claude.ai|claude.com|*.claude.com|claude.app|*.claude.app|clau.de|*.clau.de|anthropic.com|*.anthropic.com|anthropic.auth0.com)
     allowed=1 ;;
 esac
 
